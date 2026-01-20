@@ -23,14 +23,13 @@ try {
   }
 
   // 2. Ambil data
-  const rows = db.prepare(`SELECT * FROM ${table.name}`).all();
+  const rows = db.prepare(`SELECT user, referral FROM ${table.name}`).all();
 
   // 3. Bangun Network
   const network = {};
   rows.forEach((row) => {
-    const values = Object.values(row);
-    const user = String(values[0]).toLowerCase().trim();
-    const referrer = String(values[1]).toLowerCase().trim();
+    const user = String(row.user).toLowerCase().trim();
+    const referrer = String(row.referral).toLowerCase().trim();
 
     if (!network[referrer]) network[referrer] = [];
     network[referrer].push(user);
