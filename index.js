@@ -11,20 +11,25 @@ const STEP = 1500;
 
 const MAX_RETRIES = 3;
 const RETRY_DELAY = 2000; // ms
+const BATCH_DELAY = 500; // delay antar batch untuk avoid rate limit
 
 const ABI = ["event Registration(address referee, address referrer)"];
 
 const db = new Database("migration.db");
 
+// ✅ MULTI-LAYER DUPLICATE PROTECTION
 db.prepare(
   `
   CREATE TABLE IF NOT EXISTS registrations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user TEXT NOT NULL,
     referral TEXT NOT NULL,
-    tx_hash TEXT UNIQUE,
+    tx_hash TEXT NOT NULL,
     block_number INTEGER,
-    block_timestamp INTEGER
+    block_timestamp INTEGER,
+    log_index INTEGER,
+    UNIQUE(tx_hash),                    -- Prevent same transaction
+    UNIQUE(user, block_number, log_index) -- Prevent same user event in same block
   )
 `,
 ).run();
@@ -35,6 +40,9 @@ db.prepare(
 ).run();
 db.prepare(
   `CREATE INDEX IF NOT EXISTS idx_block ON registrations(block_number)`,
+).run();
+db.prepare(
+  `CREATE INDEX IF NOT EXISTS idx_tx_hash ON registrations(tx_hash)`,
 ).run();
 
 db.prepare(
@@ -51,8 +59,8 @@ const contract = new ethers.Contract(OLD_CONTRACT, ABI, provider);
 
 const insertStmt = db.prepare(`
   INSERT OR IGNORE INTO registrations
-  (user, referral, tx_hash, block_number, block_timestamp)
-  VALUES (?, ?, ?, ?, ?)
+  (user, referral, tx_hash, block_number, block_timestamp, log_index)
+  VALUES (?, ?, ?, ?, ?, ?)
 `);
 
 const updateProgressStmt = db.prepare(`
@@ -64,6 +72,11 @@ const getProgressStmt = db.prepare(`
   SELECT last_synced_block FROM sync_progress WHERE id = 1
 `);
 
+// ✅ Check if tx_hash already exists (extra safety check)
+const checkTxExistsStmt = db.prepare(`
+  SELECT 1 FROM registrations WHERE tx_hash = ? LIMIT 1
+`);
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -71,7 +84,7 @@ function sleep(ms) {
 async function fetchEventsWithRetry(fromBlock, toBlock, retries = 0) {
   try {
     const events = await contract.queryFilter(
-      contract.filters.Registration(),
+      "Registration",
       fromBlock,
       toBlock,
     );
@@ -85,6 +98,33 @@ async function fetchEventsWithRetry(fromBlock, toBlock, retries = 0) {
       return fetchEventsWithRetry(fromBlock, toBlock, retries + 1);
     }
     throw error;
+  }
+}
+
+// Cache untuk block timestamp agar tidak fetch berulang
+const blockCache = new Map();
+
+async function getBlockTimestamp(blockNumber, retries = 0) {
+  if (blockCache.has(blockNumber)) {
+    return blockCache.get(blockNumber);
+  }
+
+  try {
+    const block = await provider.getBlock(blockNumber);
+    if (block && block.timestamp) {
+      blockCache.set(blockNumber, block.timestamp);
+      return block.timestamp;
+    }
+    throw new Error("Block timestamp not found");
+  } catch (error) {
+    if (retries < MAX_RETRIES) {
+      await sleep(RETRY_DELAY);
+      return getBlockTimestamp(blockNumber, retries + 1);
+    }
+    console.warn(
+      `⚠️  Could not fetch timestamp for block ${blockNumber}, using 0`,
+    );
+    return 0;
   }
 }
 
@@ -117,6 +157,7 @@ async function run() {
   }
 
   let totalEvents = 0;
+  let skippedDuplicates = 0;
   const startTime = Date.now();
 
   try {
@@ -133,25 +174,53 @@ async function run() {
         const events = await fetchEventsWithRetry(fromBlock, toBlock);
 
         if (events.length > 0) {
-          const insertTx = db.transaction(() => {
-            for (const e of events) {
-              const result = insertStmt.run(
-                e.args.referee.toLowerCase(),
-                e.args.referrer.toLowerCase(),
-                e.transactionHash,
-                e.blockNumber,
-                0,
-              );
+          console.log(`  📥 Processing ${events.length} events...`);
 
-              if (result.changes > 0) {
-                totalEvents++;
-              }
+          // Fetch semua unique block timestamps yang dibutuhkan
+          const uniqueBlocks = [...new Set(events.map((e) => e.blockNumber))];
+          for (const blockNum of uniqueBlocks) {
+            await getBlockTimestamp(blockNum);
+          }
+
+          // ✅ Filter duplicates BEFORE inserting
+          const newEvents = events.filter((e) => {
+            const exists = checkTxExistsStmt.get(e.transactionHash);
+            if (exists) {
+              skippedDuplicates++;
+              return false;
             }
+            return true;
           });
 
-          insertTx();
+          if (newEvents.length > 0) {
+            const insertTx = db.transaction(() => {
+              for (const e of newEvents) {
+                const timestamp = blockCache.get(e.blockNumber) || 0;
+
+                const result = insertStmt.run(
+                  e.args.referee.toLowerCase(),
+                  e.args.referrer.toLowerCase(),
+                  e.transactionHash,
+                  e.blockNumber,
+                  timestamp,
+                  e.index || 0, // log index untuk additional uniqueness
+                );
+
+                if (result.changes > 0) {
+                  totalEvents++;
+                }
+              }
+            });
+
+            insertTx();
+          }
+
+          const skipMsg =
+            skippedDuplicates > 0
+              ? ` (skipped ${skippedDuplicates} duplicates)`
+              : "";
           console.log(
-            `  ✓ Found ${events.length} events (${totalEvents} total)`,
+            `  ✅ Saved ${newEvents.length}/${events.length} events (${totalEvents} total)${skipMsg}`,
           );
         }
 
@@ -167,12 +236,14 @@ async function run() {
 
       fromBlock = toBlock + 1;
 
-      await sleep(100);
+      // Delay untuk menghindari rate limit
+      await sleep(BATCH_DELAY);
     }
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log(`\n✅ Migration complete!`);
-    console.log(`📈 Total events: ${totalEvents}`);
+    console.log(`📈 Total events inserted: ${totalEvents}`);
+    console.log(`🚫 Total duplicates skipped: ${skippedDuplicates}`);
     console.log(`⏱️  Duration: ${duration}s`);
 
     const stats = db
@@ -194,6 +265,47 @@ async function run() {
     console.log(`   Unique users: ${stats.unique_users}`);
     console.log(`   Unique referrals: ${stats.unique_referrals}`);
     console.log(`   Block range: ${stats.first_block} - ${stats.last_block}`);
+
+    // ✅ DUPLICATE CHECK - Verify data integrity
+    console.log(`\n🔍 Data Integrity Check:`);
+
+    const duplicateTxHashes = db
+      .prepare(
+        `
+      SELECT tx_hash, COUNT(*) as count 
+      FROM registrations 
+      GROUP BY tx_hash 
+      HAVING count > 1
+    `,
+      )
+      .all();
+
+    if (duplicateTxHashes.length > 0) {
+      console.log(
+        `   ⚠️  WARNING: Found ${duplicateTxHashes.length} duplicate tx_hashes!`,
+      );
+    } else {
+      console.log(`   ✅ No duplicate tx_hashes found`);
+    }
+
+    const duplicateUsers = db
+      .prepare(
+        `
+      SELECT user, block_number, COUNT(*) as count 
+      FROM registrations 
+      GROUP BY user, block_number 
+      HAVING count > 1
+    `,
+      )
+      .all();
+
+    if (duplicateUsers.length > 0) {
+      console.log(
+        `   ⚠️  WARNING: Found ${duplicateUsers.length} users with multiple registrations in same block!`,
+      );
+    } else {
+      console.log(`   ✅ No duplicate user registrations in same blocks`);
+    }
 
     console.log(`\n👥 Top 10 Referrals:`);
     const topReferrals = db

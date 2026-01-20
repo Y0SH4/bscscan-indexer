@@ -13,6 +13,7 @@
   "packageManager": "pnpm@10.28.0",
   "dependencies": {
     "better-sqlite3": "^12.6.2",
-    "ethers": "^6.16.0"
+    "ethers": "^6.16.0",
+    "sqlite3": "^5.1.7"
   }
 }
